@@ -30,10 +30,12 @@ import (
 	"testing"
 	"time"
 
+	pb "cloud.google.com/go/ai/generativelanguage/apiv1beta/generativelanguagepb"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 const (
@@ -652,7 +654,6 @@ func TestJoinResponses(t *testing.T) {
 				FinishReason: FinishReason(3),
 			},
 			{
-				// ignored
 				Index:        1,
 				Content:      &Content{Role: roleModel, Parts: []Part{Text(";r2 i1")}},
 				FinishReason: FinishReason(4),
@@ -674,11 +675,178 @@ func TestJoinResponses(t *testing.T) {
 				Content:      &Content{Role: roleModel, Parts: []Part{Text("r1 i0;r2 i0")}},
 				FinishReason: FinishReason(3),
 			},
+			{
+				Index:        1,
+				Content:      &Content{Role: roleModel, Parts: []Part{Text(";r2 i1")}},
+				FinishReason: FinishReason(4),
+			},
 		},
 		PromptFeedback: &PromptFeedback{BlockReason: BlockReasonSafety},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("\ngot %+v\nwant %+v", got, want)
+	}
+}
+
+func TestJoinResponsesFunctionCallFragments(t *testing.T) {
+	r1 := &GenerateContentResponse{
+		Candidates: []*Candidate{{
+			Index: 0,
+			Content: &Content{
+				Role: roleModel,
+				Parts: []Part{
+					Text("look "),
+					FunctionCall{Name: "lookup_order", Args: map[string]any{
+						"order_id": "A",
+						"status":   "old",
+					}},
+				},
+			},
+		}},
+	}
+	r2 := &GenerateContentResponse{
+		Candidates: []*Candidate{{
+			Index: 0,
+			Content: &Content{
+				Role: roleModel,
+				Parts: []Part{
+					FunctionCall{Name: "lookup_order", Args: map[string]any{
+						"status": "pending",
+					}},
+					FunctionCall{Name: "lookup_order"},
+					Text("up"),
+				},
+			},
+		}},
+	}
+	got := joinResponses(r1, r2)
+	want := &GenerateContentResponse{
+		Candidates: []*Candidate{{
+			Index: 0,
+			Content: &Content{
+				Role: roleModel,
+				Parts: []Part{
+					Text("look "),
+					FunctionCall{Name: "lookup_order", Args: map[string]any{
+						"order_id": "A",
+						"status":   "pending",
+					}},
+					Text("up"),
+				},
+			},
+		}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("\ngot  %#v\nwant %#v", got.Candidates[0].Content.Parts, want.Candidates[0].Content.Parts)
+	}
+}
+
+func TestChatSessionNormalizesOldHistory(t *testing.T) {
+	cs := &ChatSession{
+		History: []*Content{{
+			Role: roleModel,
+			Parts: []Part{
+				FunctionCall{Name: "lookup_order", Args: map[string]any{"order_id": "A"}},
+				FunctionCall{Name: "lookup_order", Args: map[string]any{"status": "pending"}},
+				FunctionCall{Name: "cancel_order"},
+			},
+		}},
+	}
+	cs.normalizeHistory()
+	got := cs.History[0].Parts
+	want := []Part{
+		FunctionCall{Name: "lookup_order", Args: map[string]any{
+			"order_id": "A",
+			"status":   "pending",
+		}},
+		FunctionCall{Name: "cancel_order", Args: map[string]any{}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("\ngot  %#v\nwant %#v", got, want)
+	}
+}
+
+func TestPartFromProtoFunctionResponse(t *testing.T) {
+	response, err := structpb.NewStruct(map[string]any{"order_id": "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := partFromProto(&pb.Part{
+		Data: &pb.Part_FunctionResponse{FunctionResponse: &pb.FunctionResponse{
+			Name:     "lookup_order",
+			Response: response,
+		}},
+	})
+	fr, ok := got.(FunctionResponse)
+	if !ok {
+		t.Fatalf("got %T, want FunctionResponse", got)
+	}
+	if fr.Name != "lookup_order" || fr.Response["order_id"] != "A" {
+		t.Errorf("got %#v", fr)
+	}
+}
+
+type fakeStream struct {
+	pb.GenerativeService_StreamGenerateContentClient
+	responses []*pb.GenerateContentResponse
+}
+
+func (f *fakeStream) Recv() (*pb.GenerateContentResponse, error) {
+	if len(f.responses) == 0 {
+		return nil, io.EOF
+	}
+	resp := f.responses[0]
+	f.responses = f.responses[1:]
+	return resp, nil
+}
+
+func TestChatSessionDropsOldStreamResponse(t *testing.T) {
+	cs := &ChatSession{round: 1}
+	cs.History = append(cs.History, NewUserContent(Text("new question")))
+
+	oldIter := &GenerateContentResponseIterator{
+		sc: &fakeStream{responses: []*pb.GenerateContentResponse{{
+			Candidates: []*pb.Candidate{{
+				Index: Ptr[int32](0),
+				Content: &pb.Content{Parts: []*pb.Part{{
+					Data: &pb.Part_Text{Text: "old answer"},
+				}}},
+			}},
+		}}},
+		cs: cs,
+	}
+	newIter := &GenerateContentResponseIterator{
+		sc: &fakeStream{responses: []*pb.GenerateContentResponse{{
+			Candidates: []*pb.Candidate{{
+				Index: Ptr[int32](0),
+				Content: &pb.Content{Parts: []*pb.Part{{
+					Data: &pb.Part_Text{Text: "new answer"},
+				}}},
+			}},
+		}}},
+		cs:    cs,
+		round: 1,
+	}
+
+	for {
+		if _, err := newIter.Next(); err == iterator.Done {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for {
+		if _, err := oldIter.Next(); err == iterator.Done {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := len(cs.History), 2; got != want {
+		t.Fatalf("history length: got %d, want %d", got, want)
+	}
+	if got, want := contentString(cs.History[1]), "new answer"; got != want {
+		t.Fatalf("history response: got %q, want %q", got, want)
 	}
 }
 

@@ -54,10 +54,21 @@ func partFromProto(p *pb.Part) Part {
 			Data:     d.InlineData.Data,
 		}
 	case *pb.Part_FunctionCall:
-		return *(FunctionCall{}).fromProto(d.FunctionCall)
+		fc := (FunctionCall{}).fromProto(d.FunctionCall)
+		if fc == nil {
+			return FunctionCall{}
+		}
+		if fc.Args == nil {
+			fc.Args = map[string]any{}
+		}
+		return *fc
 
 	case *pb.Part_FunctionResponse:
-		panic("FunctionResponse unimplemented")
+		fr := (FunctionResponse{}).fromProto(d.FunctionResponse)
+		if fr == nil {
+			return FunctionResponse{}
+		}
+		return *fr
 
 	case *pb.Part_ExecutableCode:
 		return (ExecutableCode{}).fromProto(d.ExecutableCode)

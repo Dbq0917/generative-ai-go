@@ -22,6 +22,7 @@ import (
 type ChatSession struct {
 	m       *GenerativeModel
 	History []*Content
+	round   int
 }
 
 // StartChat starts a chat session.
@@ -31,6 +32,8 @@ func (m *GenerativeModel) StartChat() *ChatSession {
 
 // SendMessage sends a request to the model as part of a chat session.
 func (cs *ChatSession) SendMessage(ctx context.Context, parts ...Part) (*GenerateContentResponse, error) {
+	cs.round++
+	cs.normalizeHistory()
 	// Call the underlying client with the entire history plus the argument Content.
 	cs.History = append(cs.History, NewUserContent(parts...))
 	req, err := cs.m.newGenerateContentRequest(cs.History...)
@@ -48,6 +51,9 @@ func (cs *ChatSession) SendMessage(ctx context.Context, parts ...Part) (*Generat
 
 // SendMessageStream is like SendMessage, but with a streaming request.
 func (cs *ChatSession) SendMessageStream(ctx context.Context, parts ...Part) *GenerateContentResponseIterator {
+	cs.round++
+	round := cs.round
+	cs.normalizeHistory()
 	cs.History = append(cs.History, NewUserContent(parts...))
 	req, err := cs.m.newGenerateContentRequest(cs.History...)
 	if err != nil {
@@ -56,9 +62,10 @@ func (cs *ChatSession) SendMessageStream(ctx context.Context, parts ...Part) *Ge
 	req.GenerationConfig.CandidateCount = Ptr[int32](1)
 	streamClient, err := cs.m.c.gc.StreamGenerateContent(ctx, req)
 	return &GenerateContentResponseIterator{
-		sc:  streamClient,
-		err: err,
-		cs:  cs,
+		sc:    streamClient,
+		err:   err,
+		cs:    cs,
+		round: round,
 	}
 }
 
@@ -76,6 +83,33 @@ func (cs *ChatSession) addToHistory(cands []*Candidate) bool {
 	return false
 }
 
+func (cs *ChatSession) addStreamToHistory(cands []*Candidate, round int) bool {
+	if round != cs.round {
+		return false
+	}
+	return cs.addToHistory(cands)
+}
+
+// normalizeHistory merges function-call fragments left in history by older
+// versions of the SDK, so an existing session can be continued.
+func (cs *ChatSession) normalizeHistory() {
+	for _, c := range cs.History {
+		if c == nil || (c.Role != roleModel && !hasFunctionCall(c.Parts)) {
+			continue
+		}
+		c.Parts = mergeParts(c.Parts)
+	}
+}
+
+func hasFunctionCall(parts []Part) bool {
+	for _, p := range parts {
+		if _, ok := p.(FunctionCall); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // copySanitizedModelContent creates a (shallow) copy of c with role set to
 // model and empty text parts removed.
 func copySanitizedModelContent(c *Content) *Content {
@@ -85,5 +119,6 @@ func copySanitizedModelContent(c *Content) *Content {
 			newc.Parts = append(newc.Parts, part)
 		}
 	}
+	newc.Parts = mergeParts(newc.Parts)
 	return newc
 }

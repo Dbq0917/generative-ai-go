@@ -247,6 +247,7 @@ type GenerateContentResponseIterator struct {
 	err    error
 	merged *GenerateContentResponse
 	cs     *ChatSession
+	round  int
 }
 
 // Next returns the next response.
@@ -258,7 +259,7 @@ func (iter *GenerateContentResponseIterator) Next() (*GenerateContentResponse, e
 	iter.err = err
 	if err == io.EOF {
 		if iter.cs != nil && iter.merged != nil {
-			iter.cs.addToHistory(iter.merged.Candidates)
+			iter.cs.addStreamToHistory(iter.merged.Candidates, iter.round)
 		}
 		return nil, iterator.Done
 	}
@@ -380,6 +381,9 @@ func joinResponses(dest, src *GenerateContentResponse) *GenerateContentResponse 
 	if dest == nil {
 		return src
 	}
+	if src == nil {
+		return dest
+	}
 	dest.Candidates = joinCandidateLists(dest.Candidates, src.Candidates)
 	// Keep dest.PromptFeedback.
 	// TODO: Take the last UsageMetadata.
@@ -387,19 +391,32 @@ func joinResponses(dest, src *GenerateContentResponse) *GenerateContentResponse 
 }
 
 func joinCandidateLists(dest, src []*Candidate) []*Candidate {
-	indexToSrcCandidate := map[int32]*Candidate{}
-	for _, s := range src {
-		indexToSrcCandidate[s.Index] = s
+	indexToDest := map[int32]int{}
+	for i, d := range dest {
+		if d != nil {
+			indexToDest[d.Index] = i
+		}
 	}
-	for _, d := range dest {
-		s := indexToSrcCandidate[d.Index]
-		if s != nil {
+	for _, s := range src {
+		if s == nil {
+			continue
+		}
+		if i, ok := indexToDest[s.Index]; ok {
+			d := dest[i]
+			if d == nil {
+				dest[i] = s
+				continue
+			}
 			d.Content = joinContent(d.Content, s.Content)
 			// Take the last of these.
 			d.FinishReason = s.FinishReason
 			// d.FinishMessage = s.FinishMessage
 			d.SafetyRatings = s.SafetyRatings
 			d.CitationMetadata = joinCitationMetadata(d.CitationMetadata, s.CitationMetadata)
+			d.TokenCount = s.TokenCount
+		} else {
+			indexToDest[s.Index] = len(dest)
+			dest = append(dest, s)
 		}
 	}
 	return dest
@@ -429,32 +446,68 @@ func joinContent(dest, src *Content) *Content {
 }
 
 func joinParts(dest, src []Part) []Part {
-	return mergeTexts(append(dest, src...))
+	return mergeParts(append(dest, src...))
 }
 
+// mergeTexts combines adjacent text fragments. It also merges fragments of
+// the same function call, with later arguments overriding earlier ones.
 func mergeTexts(in []Part) []Part {
+	return mergeParts(in)
+}
+
+func mergeParts(in []Part) []Part {
 	var out []Part
-	i := 0
-	for i < len(in) {
-		if t, ok := in[i].(Text); ok {
-			texts := []string{string(t)}
-			var j int
-			for j = i + 1; j < len(in); j++ {
-				if t, ok := in[j].(Text); ok {
-					texts = append(texts, string(t))
-				} else {
-					break
+	functionCallIndex := map[string]int{}
+	for _, p := range in {
+		switch p := p.(type) {
+		case Text:
+			if n := len(out); n > 0 {
+				if t, ok := out[n-1].(Text); ok {
+					out[n-1] = Text(string(t) + string(p))
+					continue
 				}
 			}
-			// j is just after the last Text.
-			out = append(out, Text(strings.Join(texts, "")))
-			i = j
-		} else {
-			out = append(out, in[i])
-			i++
+			out = append(out, p)
+		case FunctionCall:
+			if i, ok := functionCallIndex[p.Name]; ok {
+				fc := out[i].(FunctionCall)
+				out[i] = mergeFunctionCall(fc, p)
+				continue
+			}
+			if n := len(out); n > 0 {
+				// A fragment may omit the name. If the neighboring fragment is
+				// the only source of the name, merge them in place.
+				if fc, ok := out[n-1].(FunctionCall); ok && (fc.Name == "" || p.Name == "") {
+					delete(functionCallIndex, fc.Name)
+					fc = mergeFunctionCall(fc, p)
+					out[n-1] = fc
+					functionCallIndex[fc.Name] = n - 1
+					continue
+				}
+			}
+			p.Args = mergeFunctionCall(FunctionCall{}, p).Args
+			functionCallIndex[p.Name] = len(out)
+			out = append(out, p)
+		default:
+			out = append(out, p)
 		}
 	}
 	return out
+}
+
+func mergeFunctionCall(dest, src FunctionCall) FunctionCall {
+	if dest.Name == "" {
+		dest.Name = src.Name
+	}
+	args := make(map[string]any, len(dest.Args)+len(src.Args))
+	for k, v := range dest.Args {
+		args[k] = v
+	}
+	for k, v := range src.Args {
+		args[k] = v
+	}
+	dest.Args = args
+	return dest
 }
 
 // transformSlice applies f to each element of from and returns
